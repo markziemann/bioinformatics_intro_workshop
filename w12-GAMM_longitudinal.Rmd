@@ -1,0 +1,287 @@
+---
+title: "Workshop 12: Generalized Additive Mixed Models for longitudinal analysis"
+author: "Burnet Bioinformatics Group"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: simplex
+    toc: true
+    code_folding: show
+    fig_width: 7
+    fig_height: 7
+    toc_float:
+      collapsed: true
+---
+
+Source: https://github.com/markziemann/bioinformatics_intro_workshop
+
+## Load packages
+
+
+```{r,libs}
+
+library("DESeq2")
+library("mgcv")
+library("tidyverse")
+library("mgcv")
+
+```
+
+## Load count data
+
+https://ftp.ncbi.nlm.nih.gov/geo/series/GSE350nnn/GSE350637/suppl/GSE350637%5FCMT1A%5Fexpected%5Fcounts%5F36libraries.tsv.gz
+
+### Summary
+
+Charcot-Marie-Tooth disease type 1A (CMT1A), caused by PMP22 duplication, is characterized by
+dysmyelination and remodeling of peripheral nerves. We performed longitudinal transcriptome
+profiling of sciatic nerves from wild-type and heterozygous CMT1A rats at approximately 2, 6
+and 12 months.
+Bulk RNA sequencing revealed genotype-associated transcriptional differences that increased
+with age, with persistent proliferation-associated signatures and enrichment of immature and
+mesenchymal-like transcriptional programs.
+The analysis additionally supported altered Schwann-cell injury response signatures,
+increased RUNX2 expression and extracellular-matrix-associated changes, including SMOC2.
+Raw sequencing data and gene-level expected counts and FPKM from all technical libraries are
+provided.
+
+## Study design
+
+Sciatic nerve RNA was isolated from 18 independent Rattus norvegicus animals: three wild-type
+and three heterozygous CMT1A rats at each of 2, approximately 6 and 12 months of age,
+including both sexes.
+
+Two independently prepared poly(A)-enriched, strand-specific technical RNA-seq libraries were
+generated per animal (36 single-end libraries total).
+Each technical library is represented by its own sample record; libraries from the same animal
+are identified in sample descriptions and are technicalreplicates.
+
+Reference : Visigalli et al. Neurobiol Dis 2026 Oct 30;231:107666. PMID: 42962774.
+
+GEO Study: GSE350637
+
+## Load data
+
+```{r,load_data}
+
+x <- read.table("GSE350637_CMT1A_expected_counts_36libraries.tsv.gz",row.names=1,header=TRUE)
+head(x)
+
+```
+
+## Load sample sheet 
+
+```{r,ss}
+
+ss <- read.table("samplesheet.tsv",header=TRUE)
+
+```
+
+## QC and MDS
+
+Counts are quite low.
+
+Consider MDS and then combine.
+
+```{r,qc}
+
+summary(colSums(x))
+sort(colSums(x))
+
+```
+
+Correlation analysis.
+
+```{r,cor1}
+
+mycor <- sapply(vdata, function(i) {
+  v <- x[,i]
+  a <- x[,i+1]
+  cor(v,a)
+} )
+
+names(mycor) <- colnames(x)[vdata]
+sort(mycor)
+
+```
+
+Run MDS
+
+```{r,mds1}
+
+mds <- cmdscale(dist(t(scale(x))),k=6)
+head(mds)
+apply(mds, 2, sd)
+barplot(apply(mds, 2, sd), names.arg=1:6)
+plot(mds, col="gray", pch=19, cex=2, xlab="Dim 1", ylab="Dim 2", main="MDS plot")
+text(mds, labels=colnames(x))
+
+```
+
+Combine technical replicates.
+
+```{r,combine}
+
+xl <- lapply(vdata, function(i) {
+  v <- x[,i]
+  a <- x[,i+1]
+  return(v+a)
+} )
+xx <- as.data.frame(do.call(cbind,xl))
+colnames(xx) <- colnames(x)[vdata]
+rownames(xx) <- rownames(x)
+str(xx)
+
+sort(colSums(xx))
+summary(colSums(xx))
+
+```
+
+Run MDS again
+
+```{r,mds2}
+
+mds <- cmdscale(dist(t(scale(xx))),k=6)
+head(mds)
+apply(mds, 2, sd)
+barplot(apply(mds, 2, sd), names.arg=1:6)
+plot(mds, col="gray", pch=19, cex=2, xlab="Dim 1", ylab="Dim 2", main="MDS plot")
+text(mds, labels=colnames(x))
+
+```
+
+## Reformat the sample sheet
+
+Condense the samplesheet.
+Convert chars to factors for DE analysis.
+
+```{r,ss2}
+
+ss2 <- ss[grep("A",ss$Label,invert=TRUE),]
+str(ss2)
+
+ss2$Group <- factor(gsub("_sciatic_nerve","",ss2$Tissue),levels=c("WT","CMT1A"))
+ss2$Sex <- factor(ss2$Sex)
+ss2$Timepoint_months <- factor(ss2$Timepoint_months,levels=c("2_months","6_months","12_months"))
+ss2$Replicate=NULL
+rownames(ss2) <- ss2$Label
+str(ss2)
+head(ss2)
+
+```
+
+## Remove silent genes
+
+```{r,filter}
+
+table(rowMeans(xx) > 5)
+xxf <- xx[rowMeans(xx) > 5,]
+
+dim(xxf)
+
+```
+
+## Prepare the gene expression data by normalising first
+
+```{r,prepdata}
+
+# counts: genes x samples matrix
+# metadata: sample information
+
+dds <- DESeqDataSetFromMatrix(
+    countData = round(xxf),
+    colData = ss2,
+    design = ~ Group + Timepoint_months
+)
+
+# Variance stabilising transformation
+vsd <- vst(dds, blind = FALSE)
+
+expr <- assay(vsd)
+
+```
+
+## Wide to long conversion of data
+
+```{r,melt}
+
+xxf_long <- melt(xxf)
+xxf_long$GeneID <- rownames(xxf)
+head(xxf_long)
+xxf_long <- xxf_long[,c(1,3,2)]
+
+xxf_long$variable <- factor(xxf_long$variable)
+
+xxf_long$Group <- factor(ss2[match(xxf_long$variable,ss2$Label),"Group"])
+xxf_long$TimePoint <- factor(ss2[match(xxf_long$variable,ss2$Label),"Timepoint_months"])
+
+```
+
+## Set up the differential expression model
+
+Firstly we will ignore effect of Sex.
+
+I recommend mgcv::bam() rather than gamm() for this application.
+
+Reasons:
+
+- Efficient for large datasets.
+
+- Supports Gaussian and negative-binomial distributions.
+
+- Supports random effects.
+
+- Supports smooth interactions between time and experimental group.
+
+- Offers REML-based smoothing parameter estimation.
+
+The mgcv documentation describes both factor-specific smooths and random effects.
+
+### Model A: Common temporal expression profile
+
+First, fit a model in which both groups share the same temporal trajectory.
+
+```{r,de_model_A}
+
+gdat <- xxf_long[grep("ENSRNOG00000000001",xxf_long$GeneID),]
+gdat$time <- as.numeric(gdat$TimePoint)
+gdat$group <- as.numeric(gdat$Group)
+
+model_A <- bam(
+    value ~
+        group +
+        s(time, k = 3) +
+        s(variable, bs = "re"),
+    data = gdat,
+    method = "fREML"
+)
+
+model_A
+
+```
+
+### Model B: Group-specific temporal expression profiles
+
+```{r,de_model_B}
+
+model_B <- bam(
+    value ~
+        group +
+        s(time, by = group, k = 3) +
+        s(variable, bs = "re"),
+    data = gdat,
+    method = "fREML"
+)
+
+model_B
+
+```
+
+## Fit Model A for all genes
+
+```{r,runallmodela}
+
+
+
+
+```
